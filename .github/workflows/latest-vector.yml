@@ -1,0 +1,213 @@
+# latest-vector: publish the monthly OpenStreetMap vector tiles of maps.black
+# to the bucket "maps" (Garage, S3 API), with build-tiles/latest-vector.sh.
+#
+# maps.black serves only its latest file and keeps no archive: a month that
+# is not copied before the next one comes is lost. So this workflow looks at
+# maps.black every 6 hours from day 1 to day MAPS_WINDOW_LAST_DAY of each
+# month. When the month is published, the next runs stop at the check.
+#
+# Jobs:
+#   check    every run. No secrets. Window, then "latest-vector.sh check":
+#            new / wait / published / month-done (one version a month, see
+#            the month marker in the script). On the last day of the window,
+#            the first run fails if maps.black still serves an older month (a
+#            red run sends a mail: run "publish" by hand when the month comes).
+#   publish  when check says "new" (schedule), or by hand (mode publish).
+#            Uses the environment "maps-publish": its secrets, and its
+#            required reviewer if one is set.
+#   verify   by hand only (mode verify). No secrets, no upload.
+#
+# This workflow uses no actions (no "uses:"): it gets its own commit with
+# plain git, and the script gets each tool at a pinned version and sha256.
+#
+# Setup (repo Settings, by the maintainer):
+#   1. Actions: allow actions for this repo (a fork starts with them off).
+#   2. Environments: new environment "maps-publish", with "deployment
+#      branches: selected" = the default branch only (a job from another
+#      branch then cannot get the secrets). Optional: a required reviewer
+#      (each publish then waits for an approval).
+#   3. Environment secrets of "maps-publish": S3_ACCESS_KEY_ID and
+#      S3_SECRET_ACCESS_KEY (the Garage key maps-ci).
+#   4. Repository variables (optional): MAPS_WINDOW_LAST_DAY (default 20),
+#      PMTILES_VERSION (default: the default of the script).
+#
+# GitHub turns off "schedule" in a public repo after 60 days with no
+# activity in the repo. It sends a mail first; turn the workflow on again
+# in the Actions tab.
+
+name: latest-vector
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check, verify (no upload) or publish"
+        type: choice
+        options: [check, verify, publish]
+        default: check
+      test_date:
+        description: "publish only: test date YYYY-MM-DD (empty = real date)"
+        type: string
+        default: ""
+      readback:
+        description: "publish only: read each file back and hash it again"
+        type: boolean
+        default: false
+      variants:
+        description: "zoom files to build (a real publish needs 11 1 14)"
+        type: string
+        default: "11 1 14"
+
+permissions: {}
+
+# "shell: bash" runs each step with -e and -o pipefail: a failure in a pipe
+# (script | tee) fails the step.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: latest-vector
+  cancel-in-progress: false
+
+env:
+  PMTILES_VERSION: ${{ vars.PMTILES_VERSION }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      state: ${{ steps.check.outputs.state }}
+      date: ${{ steps.check.outputs.date }}
+    steps:
+      - name: Window
+        id: window
+        env:
+          EVENT: ${{ github.event_name }}
+          LAST_DAY: ${{ vars.MAPS_WINDOW_LAST_DAY }}
+        run: |
+          last=${LAST_DAY:-20}
+          if ! [[ $last =~ ^[0-9]+$ ]] || [ "$last" -lt 1 ] || [ "$last" -gt 31 ]; then
+            echo "::error::MAPS_WINDOW_LAST_DAY must be 1 to 31 (now '$last')"; exit 1
+          fi
+          day=$(date -u +%-d)
+          echo "day $day of the month, window 1 to $last, event $EVENT"
+          if [ "$EVENT" = schedule ] && [ "$day" -gt "$last" ]; then
+            echo "out of the window: nothing to do"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+          echo "last=$last" >> "$GITHUB_OUTPUT"
+
+      - name: Get this commit (plain git)
+        if: steps.window.outputs.skip == '0'
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -C src checkout -q FETCH_HEAD
+          git -C src log -1 --format='%H %s'
+
+      - name: Check maps.black
+        id: check
+        if: steps.window.outputs.skip == '0'
+        run: src/build-tiles/latest-vector.sh check | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Month missing at the end of the window
+        if: steps.window.outputs.skip == '0' && github.event_name == 'schedule'
+        env:
+          LAST: ${{ steps.window.outputs.last }}
+          SRC_DATE: ${{ steps.check.outputs.date }}
+          STATE: ${{ steps.check.outputs.state }}
+        run: |
+          # Only the first run of the last day, so that one mail goes out.
+          if [ "$(date -u +%-d)" != "$LAST" ] || [ "$(date -u +%-H)" -ge 6 ]; then exit 0; fi
+          # published or month-done, but of an older month: this month is missing.
+          if { [ "$STATE" = published ] || [ "$STATE" = month-done ]; } && [ "${SRC_DATE:0:7}" != "$(date -u +%Y-%m)" ]; then
+            echo "::error::day $LAST: maps.black still serves $SRC_DATE. Run this workflow by hand (mode publish) when the new month comes, before maps.black replaces it"
+            exit 1
+          fi
+
+  publish:
+    needs: check
+    if: >-
+      (github.event_name == 'schedule' && needs.check.outputs.state == 'new') ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    environment: maps-publish
+    steps:
+      - name: Get this commit (plain git)
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -C src checkout -q FETCH_HEAD
+          git -C src log -1 --format='%H %s'
+
+      - name: Work folder (the disk with the most free space)
+        run: |
+          df -h / /mnt "$RUNNER_TEMP" || true
+          # First choice: RUNNER_TEMP. Fallback: /mnt, if it has more space.
+          work=$RUNNER_TEMP/latest-vector
+          free_t=$(df -BG --output=avail "$RUNNER_TEMP" | tail -1 | tr -dc 0-9)
+          free_m=$(df -BG --output=avail /mnt 2>/dev/null | tail -1 | tr -dc 0-9)
+          if [ -n "$free_m" ] && [ "$free_m" -gt "$free_t" ]; then
+            echo "NOTE: /mnt has more free space (${free_m}G) than $RUNNER_TEMP (${free_t}G): work in /mnt"
+            sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/latest-vector
+            work=/mnt/latest-vector
+          fi
+          echo "WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Publish
+        env:
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          TEST_DATE: ${{ inputs.test_date }}
+          READBACK: ${{ inputs.readback && '1' || '0' }}
+          VARIANTS: ${{ inputs.variants || '11 1 14' }}
+        run: |
+          [[ $VARIANTS =~ ^[0-9\ ]+$ ]] || { echo "::error::variants: numbers and spaces only"; exit 2; }
+          rc=0
+          src/build-tiles/latest-vector.sh publish < /dev/null 2>&1 | tee "$RUNNER_TEMP/publish.log" || rc=$?
+          { echo '```'; grep -E '^(OK|DIFF|FAIL|ERROR|RESULT|TEST objects)' "$RUNNER_TEMP/publish.log" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+  verify:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'verify'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - name: Get this commit (plain git)
+        run: |
+          git init -q src
+          git -C src fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -C src checkout -q FETCH_HEAD
+          git -C src log -1 --format='%H %s'
+
+      - name: Work folder (the disk with the most free space)
+        run: |
+          df -h / /mnt "$RUNNER_TEMP" || true
+          # First choice: RUNNER_TEMP. Fallback: /mnt, if it has more space.
+          work=$RUNNER_TEMP/latest-vector
+          free_t=$(df -BG --output=avail "$RUNNER_TEMP" | tail -1 | tr -dc 0-9)
+          free_m=$(df -BG --output=avail /mnt 2>/dev/null | tail -1 | tr -dc 0-9)
+          if [ -n "$free_m" ] && [ "$free_m" -gt "$free_t" ]; then
+            echo "NOTE: /mnt has more free space (${free_m}G) than $RUNNER_TEMP (${free_t}G): work in /mnt"
+            sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/latest-vector
+            work=/mnt/latest-vector
+          fi
+          echo "WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Verify
+        env:
+          VARIANTS: ${{ inputs.variants || '11 1 14' }}
+        run: |
+          [[ $VARIANTS =~ ^[0-9\ ]+$ ]] || { echo "::error::variants: numbers and spaces only"; exit 2; }
+          rc=0
+          src/build-tiles/latest-vector.sh verify < /dev/null 2>&1 | tee "$RUNNER_TEMP/verify.log" || rc=$?
+          { echo '```'; grep -E '^(OK|DIFF|FAIL|ERROR|RESULT)' "$RUNNER_TEMP/verify.log" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
