@@ -16,7 +16,9 @@
 #            for that month in the public folder. Print the result. In GitHub
 #            Actions, also write it to $GITHUB_OUTPUT (date, size, state).
 #            state: new (not published, old enough to build), wait (too new,
-#            see MIN_AGE_HOURS), published (already there).
+#            see MIN_AGE_HOURS), published (this date is there already),
+#            month-done (another file of this month, or of a later month, is
+#            published: see the month marker below).
 #   verify   Build all files for the month that maps.black serves now, WITHOUT
 #            an upload, and compare the .meta4 and .torrent of each file with
 #            the published ones. Use it while maps.black still serves a month
@@ -28,7 +30,16 @@
 #            the .pmtiles files, then the .torrent files, then the .meta4
 #            files, the z14 .meta4 last (it marks a complete month, see check).
 #            If a step fails, it deletes the objects that this run uploaded.
+#            A real publish (no TEST_DATE) then writes the month marker.
 #            It does not write the index page of the folder.
+#
+# Month marker: the object latest-vector.txt in the folder (READ_BASE) holds
+# the date of the last month that a real publish made, for example
+# 2026-11-01. One month gets one version: check and publish skip a file of
+# maps.black whose month is not later than the month of the marker. It is the
+# only object that a publish replaces. With no marker (404), check and publish
+# use only the date rule (the z14 .meta4 of that date) and say so. To publish
+# a second file of a month, change or delete the marker by hand first.
 #
 # Files made for date D (the date of Last-Modified on maps.black):
 #   openstreetmap-openmaptiles.D.z00-z14.pmtiles  the maps.black file as it is
@@ -106,6 +117,7 @@ S3_PREFIX=${S3_PREFIX:-2}
 S3_REGION=${S3_REGION:-garage}
 TEST_DATE=${TEST_DATE:-}
 READBACK=${READBACK:-0}
+MARKER=latest-vector.txt
 
 # Pinned tools. To change a version, change its sha256 too (from the release
 # page of the project; go.dev/dl for Go).
@@ -244,7 +256,7 @@ setup_s3() {
 
 content_type() {
   case $1 in
-    *.meta4) echo text/plain ;;
+    *.meta4|*.txt) echo text/plain ;;
     *) echo application/octet-stream ;;
   esac
 }
@@ -304,6 +316,26 @@ published() {
   esac
 }
 
+# marker_date: set MARKER_DATE from the month marker in READ_BASE, or to ""
+# when there is no marker.
+marker_date() {
+  local code
+  code=$(curl -sS --retry 3 -o "$WORK/marker.txt" -w '%{http_code}' "$READ_BASE/$MARKER")
+  case $code in
+    200) MARKER_DATE=$(head -1 "$WORK/marker.txt" | tr -d '\r')
+         [[ $MARKER_DATE =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
+           || die "$READ_BASE/$MARKER does not hold a date YYYY-MM-DD" ;;
+    404) MARKER_DATE=""
+         echo "NOTE: no month marker $READ_BASE/$MARKER: only the date rule applies" >&2 ;;
+    *) die "cannot read the month marker: HTTP $code from $READ_BASE/$MARKER" ;;
+  esac
+}
+
+# month_done DATE: true if the marker shows the month of DATE, or a later one.
+month_done() {
+  [ -n "$MARKER_DATE" ] && [[ ! "${1:0:7}" > "${MARKER_DATE:0:7}" ]]
+}
+
 gh_output() { [ -n "${GITHUB_OUTPUT:-}" ] && echo "$1=$2" >> "$GITHUB_OUTPUT"; return 0; }
 
 # timed NAME CMD...: run CMD; with GNU time, keep its report in time-NAME.txt.
@@ -330,8 +362,12 @@ mode_check() {
   local now age_h state
   now=$(date -u +%s)
   age_h=$(( (now - $(date -u -d "$SRC_LM" +%s)) / 3600 ))
+  mkdir -p "$WORK" || die "cannot make $WORK"
+  marker_date
   if published "$SRC_DATE"; then
     state=published
+  elif month_done "$SRC_DATE"; then
+    state=month-done
   elif [ "$age_h" -lt "$MIN_AGE_HOURS" ]; then
     state="wait"
   else
@@ -340,6 +376,7 @@ mode_check() {
   echo "source:    $SOURCE"
   echo "date:      $SRC_DATE (Last-Modified: $SRC_LM, $age_h h old)"
   echo "size:      $SRC_SIZE bytes"
+  echo "marker:    ${MARKER_DATE:-(none)}"
   echo "state:     $state"
   gh_output date "$SRC_DATE"
   gh_output size "$SRC_SIZE"
@@ -384,6 +421,11 @@ mode_build() {
       [ "$age_h" -ge "$MIN_AGE_HOURS" ] || die "the source is $age_h h old, less than MIN_AGE_HOURS=$MIN_AGE_HOURS"
     fi
     published "$date" && die "$date is published already in $READ_BASE"
+    if [ -z "$TEST_DATE" ]; then
+      marker_date
+      ! month_done "$date" \
+        || die "the month marker says $MARKER_DATE: the month of $date is done (one version a month). To publish it anyway, change the marker first"
+    fi
   fi
 
   local free_gb
@@ -471,6 +513,19 @@ mode_build() {
     for name in "${names[@]}"; do [[ $name == *z00-z14* ]] && upload "$RUN/new/$name.meta4"; done
     trap - EXIT INT TERM
     log "upload done: ${#UPLOADED[@]} objects"
+    # The month marker (not with TEST_DATE). It replaces the old marker. If it
+    # fails, the month stays published (the date rule still sees it).
+    if [ -z "$TEST_DATE" ]; then
+      printf '%s\n' "$date" > "$RUN/$MARKER"
+      if "$RCLONE" copyto "${RC_FLAGS[@]}" --header-upload "Content-Type: text/plain" \
+           "$RUN/$MARKER" "$DEST/$MARKER" >> "$RUN/rclone-upload.log" 2>&1; then
+        log "month marker: $MARKER = $date"
+      else
+        tail -5 "$RUN/rclone-upload.log"
+        echo "ERROR: the month marker was not written. Write it by hand: $MARKER = $date"
+        result=FAIL
+      fi
+    fi
     echo
     echo "---- publish checks (read from $READ_BASE) ----"
     local want got
@@ -483,6 +538,11 @@ mode_build() {
         else echo "FAIL $f: size $got, want $want"; result=FAIL; fi
       done
     done
+    if [ -z "$TEST_DATE" ]; then
+      got=$(curl -fsS --retry 3 "$READ_BASE/$MARKER" | head -1)
+      if [ "$got" = "$date" ]; then echo "OK   $MARKER: $got"
+      else echo "FAIL $MARKER: '$got', want $date"; result=FAIL; fi
+    fi
   fi
 
   # verify: the new files must be identical to the published ones. publish
