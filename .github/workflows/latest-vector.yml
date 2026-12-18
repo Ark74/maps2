@@ -28,7 +28,7 @@
 #      (each publish then waits for an approval).
 #   3. Environment secrets of "maps-publish": S3_ACCESS_KEY_ID and
 #      S3_SECRET_ACCESS_KEY (the Garage key maps-ci).
-#   4. Repository variables (optional): MAPS_WINDOW_LAST_DAY (default 20),
+#   4. Repository variables (optional): MAPS_WINDOW_LAST_DAY (default 25),
 #      PMTILES_VERSION (default: the default of the script).
 #
 # GitHub turns off "schedule" in a public repo after 60 days with no
@@ -89,7 +89,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           LAST_DAY: ${{ vars.MAPS_WINDOW_LAST_DAY }}
         run: |
-          last=${LAST_DAY:-20}
+          last=${LAST_DAY:-25}
           if ! [[ $last =~ ^[0-9]+$ ]] || [ "$last" -lt 1 ] || [ "$last" -gt 31 ]; then
             echo "::error::MAPS_WINDOW_LAST_DAY must be 1 to 31 (now '$last')"; exit 1
           fi
