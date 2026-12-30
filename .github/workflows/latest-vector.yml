@@ -3,15 +3,15 @@
 #
 # maps.black serves only its latest file and keeps no archive: a month that
 # is not copied before the next one comes is lost. So this workflow looks at
-# maps.black every 6 hours from day 1 to day MAPS_WINDOW_LAST_DAY of each
-# month. When the month is published, the next runs stop at the check.
+# maps.black every 6 hours from day 1 to day 25 of each month. The days are in
+# the cron line only: each run does its work, on any day. When the month is
+# published, the next runs stop at the check. A month that comes after day 25
+# is published by the first run of the next month.
 #
 # Jobs:
-#   check    every run. No secrets. Window, then "latest-vector.sh check":
+#   check    every run. No secrets. Runs "latest-vector.sh check":
 #            new / wait / published / month-done (one version a month, see
-#            the month marker in the script). On the last day of the window,
-#            the first run fails if maps.black still serves an older month (a
-#            red run sends a mail: run "publish" by hand when the month comes).
+#            the month marker in the script).
 #   publish  when check says "new" (schedule), or by hand (mode publish).
 #            Uses the environment "maps-publish": its secrets, and its
 #            required reviewer if one is set.
@@ -28,8 +28,8 @@
 #      (each publish then waits for an approval).
 #   3. Environment secrets of "maps-publish": S3_ACCESS_KEY_ID and
 #      S3_SECRET_ACCESS_KEY (the Garage key maps-ci).
-#   4. Repository variables (optional): MAPS_WINDOW_LAST_DAY (default 25),
-#      PMTILES_VERSION (default: the default of the script).
+#   4. Repository variable (optional): PMTILES_VERSION (default: the default
+#      of the script).
 #
 # GitHub turns off "schedule" in a public repo after 60 days with no
 # activity in the repo. It sends a mail first; turn the workflow on again
@@ -39,7 +39,7 @@ name: latest-vector
 
 on:
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "17 */6 1-25 * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -83,28 +83,7 @@ jobs:
       state: ${{ steps.check.outputs.state }}
       date: ${{ steps.check.outputs.date }}
     steps:
-      - name: Window
-        id: window
-        env:
-          EVENT: ${{ github.event_name }}
-          LAST_DAY: ${{ vars.MAPS_WINDOW_LAST_DAY }}
-        run: |
-          last=${LAST_DAY:-25}
-          if ! [[ $last =~ ^[0-9]+$ ]] || [ "$last" -lt 1 ] || [ "$last" -gt 31 ]; then
-            echo "::error::MAPS_WINDOW_LAST_DAY must be 1 to 31 (now '$last')"; exit 1
-          fi
-          day=$(date -u +%-d)
-          echo "day $day of the month, window 1 to $last, event $EVENT"
-          if [ "$EVENT" = schedule ] && [ "$day" -gt "$last" ]; then
-            echo "out of the window: nothing to do"
-            echo "skip=1" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=0" >> "$GITHUB_OUTPUT"
-          fi
-          echo "last=$last" >> "$GITHUB_OUTPUT"
-
       - name: Get this commit (plain git)
-        if: steps.window.outputs.skip == '0'
         run: |
           git init -q src
           git -C src fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
@@ -113,23 +92,7 @@ jobs:
 
       - name: Check maps.black
         id: check
-        if: steps.window.outputs.skip == '0'
         run: src/build-tiles/latest-vector.sh check | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Month missing at the end of the window
-        if: steps.window.outputs.skip == '0' && github.event_name == 'schedule'
-        env:
-          LAST: ${{ steps.window.outputs.last }}
-          SRC_DATE: ${{ steps.check.outputs.date }}
-          STATE: ${{ steps.check.outputs.state }}
-        run: |
-          # Only the first run of the last day, so that one mail goes out.
-          if [ "$(date -u +%-d)" != "$LAST" ] || [ "$(date -u +%-H)" -ge 6 ]; then exit 0; fi
-          # published or month-done, but of an older month: this month is missing.
-          if { [ "$STATE" = published ] || [ "$STATE" = month-done ]; } && [ "${SRC_DATE:0:7}" != "$(date -u +%Y-%m)" ]; then
-            echo "::error::day $LAST: maps.black still serves $SRC_DATE. Run this workflow by hand (mode publish) when the new month comes, before maps.black replaces it"
-            exit 1
-          fi
 
   publish:
     needs: check
